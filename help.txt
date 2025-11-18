@@ -1,0 +1,4 @@
+usbipd attach --wsl --busid <busid>
+source ~/pb2025_infantry_ws/install/setup.bash 
+source install/setup.bash
+ros2 launch adaptive_detector adaptive_fusion_launch.py use_rviz:=True

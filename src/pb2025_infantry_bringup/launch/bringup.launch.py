@@ -77,8 +77,8 @@ def generate_launch_description():
 
     declare_detector_cmd = DeclareLaunchArgument(
         "detector",
-        default_value="openvino",
-        description="Type of detector to use (option: 'opencv', 'openvino')",
+        default_value="opencv",
+        description="Type of detector to use (option: 'opencv', 'openvino', 'adaptive')",
     )
 
     declare_use_hik_camera_cmd = DeclareLaunchArgument(
