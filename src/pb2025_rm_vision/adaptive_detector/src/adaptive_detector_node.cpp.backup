@@ -1,0 +1,359 @@
+// Copyright 2025 SMBU PolarBear Robotics Team
+// Licensed under the MIT License
+
+#include "adaptive_detector/adaptive_detector_node.hpp"
+
+#include <cv_bridge/cv_bridge.h>
+
+#include <chrono>
+
+namespace rm_auto_aim
+{
+
+AdaptiveDetectorNode::AdaptiveDetectorNode(const rclcpp::NodeOptions & options)
+: Node("adaptive_detector", options)
+{
+  RCLCPP_INFO(this->get_logger(), "Starting AdaptiveDetectorNode...");
+
+  // Declare parameters with defaults
+  this->declare_parameter("brightness_low_threshold", params_.brightness_low_threshold);
+  this->declare_parameter("brightness_high_threshold", params_.brightness_high_threshold);
+  this->declare_parameter("std_threshold", params_.std_threshold);
+  this->declare_parameter("enable_verification", params_.enable_verification);
+  this->declare_parameter(
+    "verification_confidence_threshold", params_.verification_confidence_threshold);
+  this->declare_parameter("hysteresis_count", params_.hysteresis_count);
+  this->declare_parameter("enable_hysteresis", params_.enable_hysteresis);
+  this->declare_parameter("downsample_ratio", params_.downsample_ratio);
+  this->declare_parameter("glare_threshold", params_.glare_threshold);
+  this->declare_parameter("debug", params_.debug);
+
+  // Load parameters
+  params_.brightness_low_threshold = this->get_parameter("brightness_low_threshold").as_double();
+  params_.brightness_high_threshold = this->get_parameter("brightness_high_threshold").as_double();
+  params_.std_threshold = this->get_parameter("std_threshold").as_double();
+  params_.enable_verification = this->get_parameter("enable_verification").as_bool();
+  params_.verification_confidence_threshold =
+    this->get_parameter("verification_confidence_threshold").as_double();
+  params_.hysteresis_count = this->get_parameter("hysteresis_count").as_int();
+  params_.enable_hysteresis = this->get_parameter("enable_hysteresis").as_bool();
+  params_.downsample_ratio = this->get_parameter("downsample_ratio").as_int();
+  params_.glare_threshold = this->get_parameter("glare_threshold").as_int();
+  params_.debug = this->get_parameter("debug").as_bool();
+
+  // Initialize lighting evaluator
+  lighting_evaluator_ = std::make_unique<LightingEvaluator>();
+  lighting_evaluator_->updateParams(params_.downsample_ratio, params_.glare_threshold);
+
+  // Initialize FPS timer
+  last_time_ = this->now();
+
+  // Set up message synchronization
+  // Subscribe to image and both detector outputs
+  img_sub_ = std::make_shared<message_filters::Subscriber<ImageMsg>>(this, "/detector/image", rclcpp::SensorDataQoS().get_rmw_qos_profile());
+  opencv_sub_ =
+    std::make_shared<message_filters::Subscriber<ArmorsMsg>>(this, "/opencv/detector/armors", rclcpp::SensorDataQoS().get_rmw_qos_profile());
+  openvino_sub_ =
+    std::make_shared<message_filters::Subscriber<ArmorsMsg>>(this, "/openvino/detector/armors", rclcpp::SensorDataQoS().get_rmw_qos_profile());
+
+  // Synchronizer with 10ms tolerance
+  sync_ = std::make_shared<message_filters::Synchronizer<SyncPolicy>>(
+    SyncPolicy(10), *img_sub_, *opencv_sub_, *openvino_sub_);
+  sync_->registerCallback(
+    std::bind(&AdaptiveDetectorNode::syncCallback, this, std::placeholders::_1,
+              std::placeholders::_2, std::placeholders::_3));
+
+  // Publisher
+  armors_pub_ = this->create_publisher<ArmorsMsg>("/detector/armors", rclcpp::SensorDataQoS());
+
+  // Debug publisher (if needed)
+  if (params_.debug) {
+    debug_img_pub_ = image_transport::create_publisher(this, "/adaptive_detector/debug_img");
+  }
+
+  // Parameter callback for hot-reloading
+  param_callback_handle_ = this->add_on_set_parameters_callback(
+    std::bind(&AdaptiveDetectorNode::parametersCallback, this, std::placeholders::_1));
+
+  RCLCPP_INFO(this->get_logger(), "AdaptiveDetectorNode initialized successfully");
+  RCLCPP_INFO(
+    this->get_logger(), "Brightness thresholds: low=%.1f, high=%.1f",
+    params_.brightness_low_threshold, params_.brightness_high_threshold);
+  RCLCPP_INFO(
+    this->get_logger(), "Verification mode: %s",
+    params_.enable_verification ? "enabled" : "disabled");
+}
+
+void AdaptiveDetectorNode::syncCallback(
+  const sensor_msgs::msg::Image::ConstSharedPtr & img_msg,
+  const auto_aim_interfaces::msg::Armors::ConstSharedPtr & opencv_armors,
+  const auto_aim_interfaces::msg::Armors::ConstSharedPtr & openvino_armors)
+{
+  auto start_time = std::chrono::steady_clock::now();
+
+  // Convert ROS image to OpenCV
+  cv_bridge::CvImageConstPtr cv_ptr;
+  try {
+    cv_ptr = cv_bridge::toCvShare(img_msg, sensor_msgs::image_encodings::BGR8);
+  } catch (cv_bridge::Exception & e) {
+    RCLCPP_ERROR(this->get_logger(), "cv_bridge exception: %s", e.what());
+    return;
+  }
+
+  // Evaluate lighting conditions (~0.5ms)
+  LightingMetrics metrics = lighting_evaluator_->evaluate(cv_ptr->image);
+
+  if (params_.debug) {
+    RCLCPP_INFO(
+      this->get_logger(), "[Lighting] %s | Current mode: %d", metrics.toString().c_str(),
+      static_cast<int>(current_mode_));
+  }
+
+  // Select detector mode
+  DetectorMode selected_mode = selectMode(metrics);
+
+  // Hysteresis: only switch mode if consistent for N frames
+  if (params_.enable_hysteresis) {
+    if (selected_mode == pending_mode_) {
+      mode_stable_count_++;
+      if (mode_stable_count_ >= params_.hysteresis_count) {
+        if (current_mode_ != pending_mode_) {
+          RCLCPP_INFO(
+            this->get_logger(), "Mode switched: %d -> %d", static_cast<int>(current_mode_),
+            static_cast<int>(pending_mode_));
+          current_mode_ = pending_mode_;
+        }
+      }
+    } else {
+      pending_mode_ = selected_mode;
+      mode_stable_count_ = 0;
+    }
+  } else {
+    current_mode_ = selected_mode;
+  }
+
+  // Select best result
+  auto result = selectBestResult(opencv_armors, openvino_armors, current_mode_);
+
+  // Publish result
+  armors_pub_->publish(*result);
+
+  auto end_time = std::chrono::steady_clock::now();
+  auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time);
+
+  // Calculate FPS
+  auto current_time = this->now();
+  double dt = (current_time - last_time_).seconds();
+  if (dt > 0.0) {
+    fps_ = 0.9 * fps_ + 0.1 * (1.0 / dt);  // Exponential moving average
+  }
+  last_time_ = current_time;
+
+  if (params_.debug) {
+    RCLCPP_INFO(
+      this->get_logger(), "[Performance] Adaptive fusion took %ld us, armors: %zu", elapsed.count(),
+      result->armors.size());
+
+    // Draw debug visualization
+    cv::Mat debug_img = cv_ptr->image.clone();
+
+    // Determine mode string and color
+    std::string mode_str;
+    cv::Scalar mode_color;
+    switch (current_mode_) {
+      case DetectorMode::OPENCV_ONLY:
+        mode_str = "OPENCV";
+        mode_color = cv::Scalar(0, 255, 0);
+        break;
+      case DetectorMode::OPENVINO_ONLY:
+        mode_str = "OPENVINO";
+        mode_color = cv::Scalar(255, 0, 255);
+        break;
+      case DetectorMode::VERIFICATION:
+        mode_str = "VERIFICATION";
+        mode_color = cv::Scalar(0, 165, 255);
+        break;
+    }
+
+    // Draw FPS and mode in top-right corner
+    std::string fps_mode_text = cv::format("%.1f FPS | %s", fps_, mode_str.c_str());
+    int baseline = 0;
+    cv::Size text_size = cv::getTextSize(fps_mode_text, cv::FONT_HERSHEY_SIMPLEX, 0.8, 2, &baseline);
+    int x_pos = debug_img.cols - text_size.width - 10;
+    int y_pos = 35;
+
+    // Draw background rectangle
+    cv::rectangle(debug_img,
+                  cv::Point(x_pos - 5, y_pos - text_size.height - 5),
+                  cv::Point(x_pos + text_size.width + 5, y_pos + 5),
+                  cv::Scalar(0, 0, 0), -1);
+
+    // Draw text
+    cv::putText(debug_img, fps_mode_text, cv::Point(x_pos, y_pos),
+                cv::FONT_HERSHEY_SIMPLEX, 0.8, mode_color, 2);
+
+    // Add text overlay with information (left side)
+    int y_offset = 30;
+    cv::putText(
+      debug_img, "Adaptive Detector", cv::Point(10, y_offset),
+      cv::FONT_HERSHEY_SIMPLEX, 0.7, cv::Scalar(0, 255, 255), 2);
+
+    y_offset += 30;
+    cv::putText(
+      debug_img, cv::format("Mode: %s", mode_str.c_str()), cv::Point(10, y_offset),
+      cv::FONT_HERSHEY_SIMPLEX, 0.6, mode_color, 2);
+
+    y_offset += 25;
+    cv::putText(
+      debug_img,
+      cv::format("Brightness: %.1f", metrics.brightness_mean), cv::Point(10, y_offset),
+      cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 255, 255), 1);
+
+    y_offset += 20;
+    cv::putText(
+      debug_img,
+      cv::format("Contrast(Std): %.1f", metrics.brightness_std), cv::Point(10, y_offset),
+      cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 255, 255), 1);
+
+    y_offset += 20;
+    cv::putText(
+      debug_img,
+      cv::format("Glare Blobs: %d", metrics.glare_blob_count), cv::Point(10, y_offset),
+      cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 255, 255), 1);
+
+    y_offset += 20;
+    cv::putText(
+      debug_img,
+      cv::format("Quality: %.2f", metrics.quality_score), cv::Point(10, y_offset),
+      cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 255, 255), 1);
+
+    y_offset += 25;
+    cv::putText(
+      debug_img,
+      cv::format("Armors: OpenCV=%zu, OpenVINO=%zu, Fused=%zu", opencv_armors->armors.size(),
+                 openvino_armors->armors.size(), result->armors.size()),
+      cv::Point(10, y_offset), cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 255, 255), 1);
+
+    y_offset += 20;
+    cv::putText(
+      debug_img,
+      cv::format("Latency: %ld us", elapsed.count()), cv::Point(10, y_offset),
+      cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 255, 255), 1);
+
+    // Publish debug image
+    sensor_msgs::msg::Image::SharedPtr debug_msg =
+      cv_bridge::CvImage(img_msg->header, "bgr8", debug_img).toImageMsg();
+    debug_img_pub_.publish(debug_msg);
+  }
+}
+
+DetectorMode AdaptiveDetectorNode::selectMode(const LightingMetrics & metrics)
+{
+  // Simple threshold-based selection for Phase 1 MVP
+  // Phase 2 will implement decision tree
+
+  if (params_.enable_verification) {
+    return DetectorMode::VERIFICATION;
+  }
+
+  // Rule 1: Very dark -> prefer OpenVINO (deep learning handles dark better)
+  if (metrics.brightness_mean < params_.brightness_low_threshold) {
+    return DetectorMode::OPENVINO_ONLY;
+  }
+
+  // Rule 2: Very bright or high glare -> prefer OpenCV (traditional CV robust to overexposure)
+  if (metrics.brightness_mean > params_.brightness_high_threshold || metrics.glare_blob_count > 2) {
+    return DetectorMode::OPENCV_ONLY;
+  }
+
+  // Rule 3: Low contrast -> prefer OpenVINO (learned features more robust)
+  if (metrics.brightness_std < params_.std_threshold) {
+    return DetectorMode::OPENVINO_ONLY;
+  }
+
+  // Rule 4: Good lighting conditions -> prefer OpenCV (faster and accurate)
+  return DetectorMode::OPENCV_ONLY;
+}
+
+auto_aim_interfaces::msg::Armors::SharedPtr AdaptiveDetectorNode::selectBestResult(
+  const auto_aim_interfaces::msg::Armors::ConstSharedPtr & opencv_armors,
+  const auto_aim_interfaces::msg::Armors::ConstSharedPtr & openvino_armors, DetectorMode mode)
+{
+  auto result = std::make_shared<auto_aim_interfaces::msg::Armors>();
+
+  switch (mode) {
+    case DetectorMode::OPENCV_ONLY:
+      *result = *opencv_armors;
+      break;
+
+    case DetectorMode::OPENVINO_ONLY:
+      *result = *openvino_armors;
+      break;
+
+    case DetectorMode::VERIFICATION:
+      // Phase 2 will implement intelligent cross-validation
+      // For now, prefer OpenVINO if both have detections, otherwise use whichever has detections
+      if (!openvino_armors->armors.empty()) {
+        *result = *openvino_armors;
+      } else {
+        *result = *opencv_armors;
+      }
+      break;
+  }
+
+  return result;
+}
+
+rcl_interfaces::msg::SetParametersResult AdaptiveDetectorNode::parametersCallback(
+  const std::vector<rclcpp::Parameter> & parameters)
+{
+  rcl_interfaces::msg::SetParametersResult result;
+  result.successful = true;
+
+  for (const auto & param : parameters) {
+    if (param.get_name() == "brightness_low_threshold") {
+      params_.brightness_low_threshold = param.as_double();
+      RCLCPP_INFO(
+        this->get_logger(), "Updated brightness_low_threshold: %.1f",
+        params_.brightness_low_threshold);
+    } else if (param.get_name() == "brightness_high_threshold") {
+      params_.brightness_high_threshold = param.as_double();
+      RCLCPP_INFO(
+        this->get_logger(), "Updated brightness_high_threshold: %.1f",
+        params_.brightness_high_threshold);
+    } else if (param.get_name() == "std_threshold") {
+      params_.std_threshold = param.as_double();
+      RCLCPP_INFO(this->get_logger(), "Updated std_threshold: %.1f", params_.std_threshold);
+    } else if (param.get_name() == "enable_verification") {
+      params_.enable_verification = param.as_bool();
+      RCLCPP_INFO(
+        this->get_logger(), "Updated enable_verification: %s",
+        params_.enable_verification ? "true" : "false");
+    } else if (param.get_name() == "verification_confidence_threshold") {
+      params_.verification_confidence_threshold = param.as_double();
+    } else if (param.get_name() == "hysteresis_count") {
+      params_.hysteresis_count = param.as_int();
+      RCLCPP_INFO(this->get_logger(), "Updated hysteresis_count: %d", params_.hysteresis_count);
+    } else if (param.get_name() == "enable_hysteresis") {
+      params_.enable_hysteresis = param.as_bool();
+    } else if (param.get_name() == "downsample_ratio") {
+      params_.downsample_ratio = param.as_int();
+      lighting_evaluator_->updateParams(params_.downsample_ratio, params_.glare_threshold);
+      RCLCPP_INFO(this->get_logger(), "Updated downsample_ratio: %d", params_.downsample_ratio);
+    } else if (param.get_name() == "glare_threshold") {
+      params_.glare_threshold = param.as_int();
+      lighting_evaluator_->updateParams(params_.downsample_ratio, params_.glare_threshold);
+      RCLCPP_INFO(this->get_logger(), "Updated glare_threshold: %d", params_.glare_threshold);
+    } else if (param.get_name() == "debug") {
+      params_.debug = param.as_bool();
+    }
+  }
+
+  return result;
+}
+
+}  // namespace rm_auto_aim
+
+#include "rclcpp_components/register_node_macro.hpp"
+
+RCLCPP_COMPONENTS_REGISTER_NODE(rm_auto_aim::AdaptiveDetectorNode)

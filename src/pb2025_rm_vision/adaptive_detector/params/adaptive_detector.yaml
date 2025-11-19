@@ -1,0 +1,21 @@
+adaptive_detector:
+  ros__parameters:
+    # Lighting evaluation thresholds
+    brightness_low_threshold: 50.0    # Below this: prefer OpenVINO (dark scenes)
+    brightness_high_threshold: 200.0  # Above this: prefer OpenCV (bright scenes)
+    std_threshold: 30.0               # Low contrast threshold: prefer OpenVINO
+
+    # Verification mode (dual detector cross-validation)
+    enable_verification: false        # Set true to run both detectors
+    verification_confidence_threshold: 0.6  # Trigger verification below this confidence
+
+    # Mode switching stability
+    hysteresis_count: 3               # Frames before switching mode
+    enable_hysteresis: true           # Enable hysteresis for stable switching
+
+    # Lighting evaluator parameters
+    downsample_ratio: 4               # Downsample for fast evaluation (1/4 resolution)
+    glare_threshold: 240              # Threshold for glare detection (0-255)
+
+    # Debug
+    debug: true                       # Enable debug logging and visualization
