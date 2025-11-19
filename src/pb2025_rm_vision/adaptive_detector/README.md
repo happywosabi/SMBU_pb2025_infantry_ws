@@ -1,162 +1,217 @@
-# Adaptive Detector - Lighting-Adaptive Fusion Detection System
+# Adaptive Detector - 光照自适应融合检测系统
 
-## Overview
+## 概述
 
-The `adaptive_detector` package implements a high-performance adaptive fusion detection system that intelligently combines OpenCV (traditional CV) and OpenVINO (YOLO-based deep learning) armor detectors with **asynchronous processing and frame skipping** for optimal performance across varying lighting conditions.
+`adaptive_detector` 软件包实现了一个高性能的自适应融合检测系统，智能地结合了 OpenCV（传统计算机视觉）和 OpenVINO（基于 YOLO 的深度学习）装甲板检测器，通过**异步处理和帧跳跃**在不同光照条件下实现最优性能。
 
-**Key Features:**
-- ✅ **High-speed asynchronous processing** - ~100 FPS (OpenCV speed), no synchronization bottleneck
-- ✅ **Adaptive frame skipping** - OpenVINO sampling rate adjusts based on lighting (5-20 Hz)
-- ✅ **Intelligent state machine** - Automatic mode switching based on detection success
-- ✅ **Lighting-driven optimization** - Dynamic sampling rate in dark/medium/bright conditions
-- ✅ **Target loss recovery** - Automatic recovery mode when target is lost
-- ✅ **Hot-reloadable parameters** - Adjust thresholds without restart
-- ✅ **Real-time FPS display** - Visual feedback in RViz debug image
+**核心特性：**
+- ✅ **高速异步处理** - ~100 FPS（OpenCV 速度），无同步瓶颈
+- ✅ **自适应帧跳跃** - OpenVINO 采样率根据光照自动调整（5-20 Hz）
+- ✅ **智能状态机** - 基于检测成功率自动切换模式
+- ✅ **光照驱动优化** - 暗光/中等/明亮条件下的动态采样率
+- ✅ **目标丢失恢复** - 目标丢失时自动恢复模式
+- ✅ **热重载参数** - 无需重启即可调整阈值
+- ✅ **实时 FPS 显示** - RViz 调试图像中的可视化反馈
 
-## Architecture
+## 系统架构
 
-### Asynchronous Processing Flow
+### 异步处理流程
 
+```mermaid
+graph TB
+    Camera[相机图像 100 Hz] --> OpenCV[OpenCV 检测器<br/>每帧处理 ~100 Hz]
+    Camera --> OpenVINO[OpenVINO 检测器<br/>基于状态的帧跳跃]
+    Camera --> Lighting[光照评估器<br/>~0.5ms]
+
+    OpenCV --> OpenCVPub[立即发布到融合节点]
+    OpenVINO --> OpenVINOCache[缓存结果供融合使用]
+    Lighting --> SamplingRate[动态采样率计算]
+
+    OpenCVPub --> Fusion[自适应融合节点<br/>异步回调]
+    OpenVINOCache --> Fusion
+    SamplingRate --> OpenVINO
+
+    Fusion --> StateMachine[状态机：选择最佳结果]
+    StateMachine --> Output[/detector/armors<br/>100 Hz 输出]
+    Output --> Tracker[跟踪器]
+
+    style Camera fill:#e1f5ff
+    style OpenCV fill:#c8e6c9
+    style OpenVINO fill:#fff9c4
+    style Fusion fill:#ffccbc
+    style Output fill:#f8bbd0
+    style Tracker fill:#d1c4e9
 ```
-Camera Image (100 Hz)
-    |
-    ├─────> OpenCV Detector (Every frame, ~100 Hz)
-    |           └──> Immediate publish to fusion
-    |
-    ├─────> OpenVINO Detector (Frame skipping based on state)
-    |           └──> Cached result used by fusion
-    |
-    └─────> Lighting Evaluator (~0.5ms)
-                └──> Dynamic sampling rate calculation
 
-Adaptive Fusion Node (Async callbacks)
-    ├─ OpenCV callback: Update state, publish immediately
-    ├─ OpenVINO callback: Cache result
-    └─ State machine: Select best result
-            └──> /detector/armors (100 Hz) ────> Tracker
+### 系统运行流程
+
+```mermaid
+sequenceDiagram
+    participant C as 相机
+    participant L as 光照评估
+    participant OCV as OpenCV检测器
+    participant OVI as OpenVINO检测器
+    participant F as 融合节点
+    participant T as 跟踪器
+
+    Note over C,T: 初始化：NORMAL 状态
+
+    loop 每帧 (10ms)
+        C->>OCV: 图像帧
+        C->>L: 图像帧
+        OCV->>F: 装甲板检测结果
+
+        alt OpenCV 检测成功
+            F->>F: 更新状态：NORMAL
+            F->>T: 发布 OpenCV 结果
+        else OpenCV 连续失败 3 次
+            F->>F: 切换状态：OPENVINO_PRIMARY
+            Note over F: OpenVINO 采样率提升至 50 Hz
+        end
+
+        L->>L: 计算亮度均值
+
+        alt 亮度 > 150 (明亮)
+            L->>OVI: 每 20 帧采样 (5 Hz)
+        else 亮度 80-150 (中等)
+            L->>OVI: 每 10 帧采样 (10 Hz)
+        else 亮度 < 80 (暗光)
+            L->>OVI: 每 5 帧采样 (20 Hz)
+        end
+
+        alt 到达采样帧
+            C->>OVI: 图像帧
+            OVI->>F: 装甲板检测结果（缓存）
+        end
+
+        alt 目标丢失 > 5 秒
+            F->>F: 切换状态：TARGET_LOST
+            Note over F: OpenVINO 采样率固定 20 Hz<br/>优先使用 OpenVINO 结果
+        end
+    end
 ```
 
-### System States
+### 系统状态
 
-| State | Trigger | OpenCV Rate | OpenVINO Rate | Output Priority |
-|-------|---------|-------------|---------------|-----------------|
-| **NORMAL** | Default, OpenCV detecting | Every frame (100 Hz) | 5-20 Hz (lighting-based) | OpenCV |
-| **OPENVINO_PRIMARY** | OpenCV misses 3x, OpenVINO detects | Every frame (100 Hz) | Every 2 frames (50 Hz) | OpenVINO |
-| **TARGET_LOST** | No detection >5 seconds | Every frame (100 Hz) | Every 5 frames (20 Hz) | OpenVINO preferred |
+| 状态 | 触发条件 | OpenCV 频率 | OpenVINO 频率 | 输出优先级 |
+|------|---------|-------------|---------------|-----------|
+| **NORMAL** | 默认，OpenCV 正常检测 | 每帧 (100 Hz) | 5-20 Hz（基于光照） | OpenCV |
+| **OPENVINO_PRIMARY** | OpenCV 连续失败 3 次，OpenVINO 检测成功 | 每帧 (100 Hz) | 每 2 帧 (50 Hz) | OpenVINO |
+| **TARGET_LOST** | 超过 5 秒无检测 | 每帧 (100 Hz) | 每 5 帧 (20 Hz) | OpenVINO 优先 |
 
-### Lighting-Based Sampling Rate
+### 基于光照的采样率
 
-| Brightness | Condition | OpenVINO Sampling | Reason |
-|------------|-----------|-------------------|--------|
-| > 150 | Normal light | Every 20 frames (5 Hz) | OpenCV sufficient, minimal overhead |
-| 80-150 | Medium light | Every 10 frames (10 Hz) | Moderate monitoring |
-| < 80 | Dark | Every 5 frames (20 Hz) | OpenVINO advantage, higher sampling |
+| 亮度值 | 条件 | OpenVINO 采样 | 原因 |
+|--------|------|--------------|------|
+| > 150 | 正常光照 | 每 20 帧 (5 Hz) | OpenCV 足够，最小开销 |
+| 80-150 | 中等光照 | 每 10 帧 (10 Hz) | 适度监控 |
+| < 80 | 暗光 | 每 5 帧 (20 Hz) | OpenVINO 优势，高采样率 |
 
-## Installation & Build
+## 安装与编译
 
 ```bash
-# Navigate to workspace
+# 导航到工作空间
 cd ~/pb2025_infantry_ws
 
-# Build the package
+# 编译软件包
 colcon build --packages-select adaptive_detector --symlink-install
 
-# Source the workspace
+# 加载工作空间
 source install/setup.bash
 ```
 
-## Usage
+## 使用方法
 
-### Recommended: Launch via Main Bringup (Integrated)
+### 推荐：通过主启动文件启动（集成模式）
 
 ```bash
-# Launch full system with adaptive fusion
+# 启动完整系统（包含自适应融合）
 ros2 launch pb2025_infantry_bringup bringup.launch.py detector:=adaptive use_rviz:=True
 ```
 
-This launches the complete system including serial communication, vision, and tracker.
+此命令启动完整系统，包括串口通信、视觉和跟踪器。
 
-### Alternative: Launch Standalone Adaptive Fusion System
+### 备选：独立启动自适应融合系统
 
 ```bash
 ros2 launch adaptive_detector adaptive_fusion_launch.py
 ```
 
-**Launch Arguments:**
-- `params_file`: Path to main node_params.yaml (default: from pb2025_infantry_bringup)
-- `adaptive_params_file`: Path to adaptive_detector.yaml (default: from adaptive_detector)
-- `use_sim_time`: Use simulation clock (default: false)
-- `use_hik_camera`: Launch camera driver (default: True)
-- `use_respawn`: Auto-restart crashed nodes (default: False)
-- `use_rviz`: Launch RViz for visualization (default: False)
-- `rviz_config_file`: Path to RViz config file (default: vision_default_view.rviz)
-- `use_robot_state_pub`: Start robot_state_publisher for TF tree (default: True)
-- `robot_name`: Robot URDF model name (default: pb2025_infantry_robot)
-- `log_level`: ROS log level (default: info)
+**启动参数：**
+- `params_file`: 主参数文件 node_params.yaml 的路径（默认：来自 pb2025_infantry_bringup）
+- `adaptive_params_file`: adaptive_detector.yaml 的路径（默认：来自 adaptive_detector）
+- `use_sim_time`: 使用仿真时钟（默认：false）
+- `use_hik_camera`: 启动相机驱动（默认：True）
+- `use_respawn`: 自动重启崩溃的节点（默认：False）
+- `use_rviz`: 启动 RViz 可视化（默认：False）
+- `rviz_config_file`: RViz 配置文件路径（默认：vision_default_view.rviz）
+- `use_robot_state_pub`: 启动 robot_state_publisher 以提供 TF 树（默认：True）
+- `robot_name`: 机器人 URDF 模型名称（默认：pb2025_infantry_robot）
+- `log_level`: ROS 日志级别（默认：info）
 
-**Important:** The launch file includes `robot_state_publisher` and `joint_state_publisher` to provide the TF tree required for RViz visualization. If you see RViz message filter errors, ensure `use_robot_state_pub:=True` (default).
+**重要提示：** 启动文件包含 `robot_state_publisher` 和 `joint_state_publisher` 以提供 RViz 可视化所需的 TF 树。如果看到 RViz 消息过滤器错误，请确保 `use_robot_state_pub:=True`（默认值）。
 
-### Example: Launch with Custom Parameters
+### 示例：使用自定义参数启动
 
 ```bash
-# Launch with RViz enabled
+# 启用 RViz
 ros2 launch adaptive_detector adaptive_fusion_launch.py \
   use_rviz:=True
 
-# Launch without camera, with RViz and debug logging
+# 不启动相机，启用 RViz 和调试日志
 ros2 launch adaptive_detector adaptive_fusion_launch.py \
   use_hik_camera:=False \
   use_rviz:=True \
   log_level:=debug
 
-# Launch for rosbag playback with RViz
+# 用于 rosbag 回放，启用 RViz
 ros2 launch adaptive_detector adaptive_fusion_launch.py \
   use_hik_camera:=False \
   use_sim_time:=True \
   use_rviz:=True
 ```
 
-### Standalone Adaptive Detector Node
+### 独立自适应检测器节点
 
-If you already have both detectors running, launch only the fusion node:
+如果两个检测器已经在运行，只需启动融合节点：
 
 ```bash
 ros2 launch adaptive_detector adaptive_detector_launch.py
 ```
 
-## System Diagnostics
+## 系统诊断
 
-### Quick Health Check
+### 快速健康检查
 
-Run the diagnostic script to verify all components are working:
+运行诊断脚本以验证所有组件正常工作：
 
 ```bash
 ./src/pb2025_rm_vision/adaptive_detector/scripts/diagnose_system.sh
 ```
 
-This checks:
-- ✓ All ROS 2 nodes are running
-- ✓ TF tree is complete
-- ✓ All topics are publishing
-- ✓ Message rates are healthy
+检查项目：
+- ✓ 所有 ROS 2 节点正在运行
+- ✓ TF 树完整
+- ✓ 所有话题正在发布
+- ✓ 消息频率正常
 
-### TF Tree Verification
+### TF 树验证
 
-If RViz shows "message filter dropping message" errors, verify the TF tree:
+如果 RViz 显示"message filter dropping message"错误，验证 TF 树：
 
 ```bash
-# Quick TF check
+# 快速 TF 检查
 ./src/pb2025_rm_vision/adaptive_detector/scripts/verify_tf.sh
 
-# Or manually check critical transform
+# 或手动检查关键变换
 ros2 run tf2_ros tf2_echo odom front_industrial_camera_optical_frame
 
-# View complete TF tree
+# 查看完整 TF 树
 ros2 run tf2_tools view_frames
 evince frames.pdf
 ```
 
-**Expected TF Tree:**
+**预期的 TF 树：**
 ```
 odom
  └── base_link
@@ -166,186 +221,186 @@ odom
                  └── front_industrial_camera_optical_frame
 ```
 
-### Common Issues
+### 常见问题
 
-#### Issue: RViz "message filter dropping message"
-**Cause:** Missing TF transforms
-**Solution:**
-1. Ensure `use_robot_state_pub:=True` when launching
-2. Verify TF topics: `ros2 topic list | grep tf`
-3. Run diagnostic script
+#### 问题：RViz "message filter dropping message"
+**原因：** 缺少 TF 变换
+**解决方案：**
+1. 确保启动时 `use_robot_state_pub:=True`
+2. 验证 TF 话题：`ros2 topic list | grep tf`
+3. 运行诊断脚本
 
-#### Issue: No camera image
-**Cause:** Camera not publishing or not launched
-**Solution:**
-1. Check camera hardware connection
-2. Verify `use_hik_camera:=True`
-3. Test camera standalone: `ros2 topic echo /front_industrial_camera/image --once`
+#### 问题：无相机图像
+**原因：** 相机未发布或未启动
+**解决方案：**
+1. 检查相机硬件连接
+2. 验证 `use_hik_camera:=True`
+3. 单独测试相机：`ros2 topic echo /front_industrial_camera/image --once`
 
-#### Issue: Detectors not publishing
-**Cause:** Namespace or parameter issues
-**Solution:**
-1. Check detector nodes: `ros2 node list | grep detector`
-2. Verify topics: `ros2 topic list | grep armors`
-3. Expected topics:
+#### 问题：检测器未发布
+**原因：** 命名空间或参数问题
+**解决方案：**
+1. 检查检测器节点：`ros2 node list | grep detector`
+2. 验证话题：`ros2 topic list | grep armors`
+3. 预期话题：
    - `/opencv/detector/armors`
    - `/openvino/detector/armors`
-   - `/detector/armors` (fusion output)
+   - `/detector/armors`（融合输出）
 
-## Parameter Tuning
+## 参数调优
 
-### Hot-Reload Parameters (No Restart Required!)
+### 热重载参数（无需重启！）
 
 ```bash
-# Adjust brightness thresholds
+# 调整亮度阈值
 ros2 param set /adaptive_detector brightness_low_threshold 60.0
 ros2 param set /adaptive_detector brightness_high_threshold 180.0
 
-# Adjust contrast threshold
+# 调整对比度阈值
 ros2 param set /adaptive_detector std_threshold 25.0
 
-# Enable verification mode (run both detectors)
+# 启用验证模式（运行两个检测器）
 ros2 param set /adaptive_detector enable_verification true
 
-# Adjust hysteresis (stability)
+# 调整滞后（稳定性）
 ros2 param set /adaptive_detector hysteresis_count 5
 
-# Enable debug logging
+# 启用调试日志
 ros2 param set /adaptive_detector debug true
 ```
 
-### Parameter File Configuration
+### 参数文件配置
 
-Edit `src/pb2025_rm_vision/adaptive_detector/params/adaptive_detector.yaml`:
+编辑 `src/pb2025_rm_vision/adaptive_detector/params/adaptive_detector.yaml`：
 
 ```yaml
 adaptive_detector:
   ros__parameters:
-    # Lighting thresholds
-    brightness_low_threshold: 50.0    # Dark threshold
-    brightness_high_threshold: 200.0  # Bright threshold
-    std_threshold: 30.0               # Low contrast threshold
+    # 光照阈值
+    brightness_low_threshold: 50.0    # 暗光阈值
+    brightness_high_threshold: 200.0  # 明亮阈值
+    std_threshold: 30.0               # 低对比度阈值
 
-    # Verification mode
+    # 验证模式
     enable_verification: false
     verification_confidence_threshold: 0.6
 
-    # Hysteresis
+    # 滞后
     hysteresis_count: 3
     enable_hysteresis: true
 
-    # Lighting evaluator
-    downsample_ratio: 4    # 1/4 resolution for speed
+    # 光照评估器
+    downsample_ratio: 4    # 1/4 分辨率以提高速度
     glare_threshold: 240   # 0-255
 
-    # Debug
+    # 调试
     debug: false
 ```
 
-## Monitoring & Debugging
+## 监控与调试
 
-### View Current Mode and Lighting Metrics
+### 查看当前模式和光照指标
 
 ```bash
-# Enable debug mode
+# 启用调试模式
 ros2 param set /adaptive_detector debug true
 
-# Watch logs
+# 观察日志
 ros2 run rqt_console rqt_console
 ```
 
-**Debug Output Example:**
+**调试输出示例：**
 ```
 [Lighting] brightness_mean=85.23, brightness_std=42.15, glare_blobs=0, quality=0.782 | Current mode: 1
 [Performance] Adaptive fusion took 523 us, armors: 2
 ```
 
-### View All Parameters
+### 查看所有参数
 
 ```bash
 ros2 param list /adaptive_detector
 ros2 param describe /adaptive_detector brightness_low_threshold
 ```
 
-### Topic Monitoring
+### 话题监控
 
 ```bash
-# View input topics
+# 查看输入话题
 ros2 topic echo /opencv/detector/armors
 ros2 topic echo /openvino/detector/armors
 
-# View fusion output
+# 查看融合输出
 ros2 topic echo /detector/armors
 
-# View camera image
+# 查看相机图像
 ros2 run rqt_image_view rqt_image_view
 ```
 
-## Performance
+## 性能
 
-### Achieved Performance (Phase 2)
+### 已实现性能（第二阶段）
 
-| Metric | Target | Status | Notes |
-|--------|--------|--------|-------|
-| Frame Rate | >70 Hz | ✅ **~100 Hz** | Async processing, no sync bottleneck |
-| Latency | <15ms total | ✅ **~10ms** | OpenCV direct path, minimal overhead |
-| Precision | No degradation | ✅ Achieved | Uses original detector output |
-| OpenVINO Overhead | Minimal | ✅ **5-20 Hz** | Adaptive sampling based on lighting |
-| Parameter Tuning | Hot-reload | ✅ Implemented | All parameters adjustable at runtime |
+| 指标 | 目标 | 状态 | 备注 |
+|------|------|------|------|
+| 帧率 | >70 Hz | ✅ **~100 Hz** | 异步处理，无同步瓶颈 |
+| 延迟 | <15ms 总计 | ✅ **~10ms** | OpenCV 直接路径，最小开销 |
+| 精度 | 无降级 | ✅ 已实现 | 使用原始检测器输出 |
+| OpenVINO 开销 | 最小 | ✅ **5-20 Hz** | 基于光照的自适应采样 |
+| 参数调优 | 热重载 | ✅ 已实现 | 所有参数可在运行时调整 |
 
-### Performance Comparison
+### 性能对比
 
-| Mode | Frame Rate | OpenVINO Usage | Best For |
-|------|------------|----------------|----------|
-| OpenCV only | ~100 Hz | 0% | Normal lighting, maximum speed |
-| OpenVINO only | ~40 Hz | 100% | Dark scenes, lower speed |
-| **Adaptive (NORMAL)** | **~100 Hz** | **5-20%** | **All conditions, optimal balance** |
-| Adaptive (OPENVINO_PRIMARY) | ~100 Hz | 50% | OpenCV struggling, fallback mode |
-| Adaptive (TARGET_LOST) | ~100 Hz | 20% | Recovery mode |
+| 模式 | 帧率 | OpenVINO 使用率 | 最适场景 |
+|------|------|----------------|---------|
+| 仅 OpenCV | ~100 Hz | 0% | 正常光照，最大速度 |
+| 仅 OpenVINO | ~40 Hz | 100% | 暗光场景，较低速度 |
+| **自适应 (NORMAL)** | **~100 Hz** | **5-20%** | **所有条件，最优平衡** |
+| 自适应 (OPENVINO_PRIMARY) | ~100 Hz | 50% | OpenCV 困难，回退模式 |
+| 自适应 (TARGET_LOST) | ~100 Hz | 20% | 恢复模式 |
 
-## Development Phases
+## 开发阶段
 
-### ✅ Phase 1: MVP - Basic Switching (COMPLETED)
+### ✅ 第一阶段：MVP - 基础切换（已完成）
 
-**Deliverables:**
-- [x] Basic lighting evaluation (brightness, std, glare)
-- [x] Simple threshold-based mode selection
-- [x] Message synchronization for dual detectors
-- [x] Parameter hot-reloading
-- [x] Complete package structure and build system
-- [x] Launch files for standalone and integrated use
+**交付内容：**
+- [x] 基础光照评估（亮度、标准差、眩光）
+- [x] 简单的基于阈值的模式选择
+- [x] 双检测器消息同步
+- [x] 参数热重载
+- [x] 完整的软件包结构和构建系统
+- [x] 独立和集成使用的启动文件
 
-### ✅ Phase 2: High-Performance Async System (COMPLETED)
+### ✅ 第二阶段：高性能异步系统（已完成）
 
-**Deliverables:**
-- [x] Asynchronous processing architecture (removed message synchronizer)
-- [x] Adaptive frame skipping with lighting-based sampling rate
-- [x] Three-state machine (NORMAL/OPENVINO_PRIMARY/TARGET_LOST)
-- [x] Dynamic OpenVINO sampling (5-20 Hz based on brightness)
-- [x] Target loss recovery mechanism
-- [x] Real-time FPS display in debug image
-- [x] Integration with main bringup system (`detector:=adaptive`)
-- [x] Performance optimization: 40 Hz → ~100 Hz
+**交付内容：**
+- [x] 异步处理架构（移除消息同步器）
+- [x] 基于光照的自适应帧跳跃和采样率
+- [x] 三状态机（NORMAL/OPENVINO_PRIMARY/TARGET_LOST）
+- [x] 动态 OpenVINO 采样（基于亮度的 5-20 Hz）
+- [x] 目标丢失恢复机制
+- [x] 调试图像中的实时 FPS 显示
+- [x] 与主启动系统集成（`detector:=adaptive`）
+- [x] 性能优化：40 Hz → ~100 Hz
 
-**Performance Achieved:**
-- Frame rate: ~100 Hz (2.5x improvement)
-- OpenVINO overhead: 5-20% (adaptive)
-- Latency: ~10ms total
+**已实现性能：**
+- 帧率：~100 Hz（2.5 倍提升）
+- OpenVINO 开销：5-20%（自适应）
+- 延迟：~10ms 总计
 
-### 📋 Phase 3: Advanced Features (Future)
+### 📋 第三阶段：高级功能（未来）
 
-**Planned:**
-- [ ] Confidence-based weighted fusion
-- [ ] Parameter preset system (indoor/outdoor/dark/bright)
-- [ ] Advanced verification mode with cross-validation
-- [ ] Machine learning-based mode selection
-- [ ] Comprehensive performance benchmarking
+**计划：**
+- [ ] 基于置信度的加权融合
+- [ ] 参数预设系统（室内/室外/暗光/明亮）
+- [ ] 高级验证模式与交叉验证
+- [ ] 基于机器学习的模式选择
+- [ ] 全面的性能基准测试
 
-## Tuning Guide
+## 调优指南
 
-### Scenario-Based Tuning
+### 基于场景的调优
 
-**Indoor Arena (Bright, Uniform Lighting):**
+**室内场地（明亮、均匀光照）：**
 ```yaml
 brightness_low_threshold: 80.0
 brightness_high_threshold: 220.0
@@ -353,7 +408,7 @@ std_threshold: 35.0
 hysteresis_count: 5
 ```
 
-**Outdoor (Variable, High Contrast):**
+**室外（多变、高对比度）：**
 ```yaml
 brightness_low_threshold: 40.0
 brightness_high_threshold: 180.0
@@ -362,97 +417,97 @@ enable_verification: true
 hysteresis_count: 3
 ```
 
-**Night Operation (Low Light):**
+**夜间作业（低光照）：**
 ```yaml
 brightness_low_threshold: 30.0
 brightness_high_threshold: 150.0
 std_threshold: 20.0
-# Prefer OpenVINO in dark conditions
+# 在暗光条件下优先使用 OpenVINO
 ```
 
-## Troubleshooting
+## 故障排除
 
-### Issue: Mode switches too frequently
+### 问题：模式切换过于频繁
 
-**Solution:** Increase hysteresis count
+**解决方案：** 增加滞后计数
 ```bash
 ros2 param set /adaptive_detector hysteresis_count 5
 ```
 
-### Issue: Wrong detector selected for conditions
+### 问题：为当前条件选择了错误的检测器
 
-**Solution:** Adjust brightness/std thresholds based on your lighting
+**解决方案：** 根据光照调整亮度/标准差阈值
 ```bash
 ros2 param set /adaptive_detector brightness_low_threshold 70.0
 ```
 
-### Issue: High latency
+### 问题：高延迟
 
-**Solution:** Increase downsample ratio for faster evaluation
+**解决方案：** 增加下采样比率以加快评估
 ```bash
 ros2 param set /adaptive_detector downsample_ratio 8
 ```
 
-### Issue: Low frame rate in adaptive mode
+### 问题：自适应模式下帧率低
 
-**Solution:** The system now uses async processing and should achieve ~100 Hz. If frame rate is low:
+**解决方案：** 系统现在使用异步处理，应达到 ~100 Hz。如果帧率低：
 ```bash
-# Check if both detectors are running
+# 检查两个检测器是否都在运行
 ros2 node list | grep detector
 
-# Verify OpenCV is publishing at high rate
+# 验证 OpenCV 是否以高频率发布
 ros2 topic hz /opencv/detector/armors
 
-# Check adaptive detector output rate
+# 检查自适应检测器输出频率
 ros2 topic hz /detector/armors
 ```
 
-Expected: `/detector/armors` should publish at ~100 Hz (OpenCV speed).
+预期：`/detector/armors` 应以 ~100 Hz 发布（OpenCV 速度）。
 
-### Issue: OpenVINO not being used
+### 问题：未使用 OpenVINO
 
-**Check state:**
+**检查状态：**
 ```bash
-# Enable debug to see current state
+# 启用调试以查看当前状态
 ros2 param set /adaptive_detector debug true
 
-# View debug image in RViz to see current mode
+# 在 RViz 中查看调试图像以查看当前模式
 ```
 
-The top-right corner shows current mode (OPENCV/OPENVINO/RECOVERY) and FPS.
+右上角显示当前模式（OPENCV/OPENVINO/RECOVERY）和 FPS。
 
-## API Reference
+## API 参考
 
-### Published Topics
+### 发布话题
 
-| Topic | Type | Description |
-|-------|------|-------------|
-| `/detector/armors` | `auto_aim_interfaces/msg/Armors` | Fused detection output |
+| 话题 | 类型 | 描述 |
+|------|------|------|
+| `/detector/armors` | `auto_aim_interfaces/msg/Armors` | 融合检测输出 |
 
-### Subscribed Topics
+### 订阅话题
 
-| Topic | Type | Description |
-|-------|------|-------------|
-| `/detector/image` | `sensor_msgs/msg/Image` | Camera image for lighting evaluation |
-| `/opencv/detector/armors` | `auto_aim_interfaces/msg/Armors` | OpenCV detector output |
-| `/openvino/detector/armors` | `auto_aim_interfaces/msg/Armors` | OpenVINO detector output |
+| 话题 | 类型 | 描述 |
+|------|------|------|
+| `/detector/image` | `sensor_msgs/msg/Image` | 用于光照评估的相机图像 |
+| `/opencv/detector/armors` | `auto_aim_interfaces/msg/Armors` | OpenCV 检测器输出 |
+| `/openvino/detector/armors` | `auto_aim_interfaces/msg/Armors` | OpenVINO 检测器输出 |
 
-### Parameters
+### 参数
 
-See [Parameter Tuning](#parameter-tuning) section above.
+参见上方[参数调优](#参数调优)部分。
 
-## Contributing
+## 贡献
 
-This is an active development project. Current status: **Phase 1 MVP Complete**.
+这是一个活跃的开发项目。当前状态：**第二阶段已完成**。
 
-For Phase 2 development plans, see [Development Phases](#development-phases).
+关于第三阶段开发计划，请参见[开发阶段](#开发阶段)。
 
-## License
+## 许可证
 
 MIT License - Copyright 2025 SMBU PolarBear Robotics Team
 
-## References
+## 参考
 
-- Original detector implementations: `armor_detector_opencv`, `armor_detector_openvino`
-- Architecture design: Based on hybrid sequential fusion approach
-- Performance targets: Intel NUC, 70+ Hz, <15ms latency
+- 原始检测器实现：`armor_detector_opencv`、`armor_detector_openvino`
+- 架构设计：基于混合顺序融合方法
+- 性能目标：Intel NUC，70+ Hz，<15ms 延迟

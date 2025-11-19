@@ -63,6 +63,8 @@ pb2025_infantry_ws/
 └── install/                          # 编译输出目录
 ```
 
+**📖 视觉系统详细文档**: 关于视觉处理包的详细介绍，请参阅 [pb2025_rm_vision 完整文档](src/pb2025_rm_vision/README.md)
+
 ---
 
 ## 2. 系统架构
@@ -347,6 +349,8 @@ armor_detector_opencv:
 - 装甲板清晰可见，无遮挡
 - 对延迟要求高（处理速度快）
 
+**📖 详细文档**: 更多信息请参阅 [OpenCV Detector 完整文档](src/pb2025_rm_vision/armor_detector_opencv/README.md)
+
 ---
 
 #### armor_detector_openvino_node
@@ -413,6 +417,8 @@ armor_detector_openvino:
 | 复杂光照 | 较差 | 优秀 |
 | CPU占用 | 低 | 中等 |
 | 需要训练 | 否（规则） | 是（模型） |
+
+**📖 详细文档**: 更多信息请参阅 [OpenVINO Detector 完整文档](src/pb2025_rm_vision/armor_detector_openvino/README.md)
 
 ---
 
@@ -502,6 +508,8 @@ ros2 launch adaptive_detector adaptive_fusion_launch.py
 - 右上角显示: `XX.X FPS | OPENCV/OPENVINO/RECOVERY`
 - 左侧显示: 当前模式、亮度、OpenVINO采样率、检测数量
 
+**📖 详细文档**: 更多信息请参阅 [Adaptive Detector 完整文档](src/pb2025_rm_vision/adaptive_detector/README.md)
+
 ---
 
 ### 3.4 跟踪节点
@@ -588,6 +596,8 @@ armor_tracker:
 | 服务名称 | 服务类型 | 说明 |
 |---------|---------|------|
 | `/tracker/reset` | `std_srvs/srv/Trigger` | 重置跟踪器状态 |
+
+**📖 详细文档**: 更多信息请参阅 [Armor Tracker 完整文档](src/pb2025_rm_vision/armor_tracker/README.md)
 
 ---
 
